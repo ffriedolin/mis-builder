@@ -55,6 +55,9 @@ class Accumulator:
         self.custom_fields = {
             custom_field: AccountingNone for custom_field in custom_field_names
         }
+        # {(root_company_id, group_id): balance in company currency}, for
+        # pbal and nbal with a field name
+        self.split_balances = defaultdict(float)
 
     def has_data(self):
         return (
@@ -75,6 +78,8 @@ class Accumulator:
         self.credit += other.credit
         for field in self.custom_fields:
             self.custom_fields[field] += other.custom_fields[field]
+        for group, balance in other.split_balances.items():
+            self.split_balances[group] += balance
         return self
 
 
@@ -88,7 +93,9 @@ class AccountingExpressionProcessor:
           nbal (negative balance only), fld (custom field)
         * mode is i (initial balance), e (ending balance),
           p (moves over period)
-        * .fieldname is used only with fldp and specifies the field name to sum
+        * .fieldname is the numerical field to sum with fld; with pbal and
+          nbal, it is a many2one field such as partner_id, and the sign is
+          tested for each value of that field on each account
         * there is also a special u mode (unallocated P&L) which computes
           the sum from the beginning until the beginning of the fiscal year
           of the period; it is only meaningful for P&L accounts
@@ -103,6 +110,8 @@ class AccountingExpressionProcessor:
         * bali[70,60]: balance of accounts 70 and 60 at the start of period;
         * bale[1%]: balance of accounts starting with 1 at end of period.
         * fldp.quantity[60%]: sum of the quantity field of moves on accounts 60
+        * pbale.partner_id[40%]: sum of the ending balances of the partners with a
+          debit balance on accounts starting with 40.
 
     How to use:
         * repeatedly invoke parse_expr() for each expression containing
@@ -119,7 +128,7 @@ class AccountingExpressionProcessor:
     How it works:
         * by accumulating the expressions before hand, it ensures to do the
           strict minimum number of queries to the database (for each period,
-          one query per domain and mode);
+          one query per domain, mode and field that splits balances);
         * it queries using the orm read_group which reduces to a query with
           sum on debit and credit and group by on account_id and company_id,
           (note: it seems the orm then does one query per account to fetch
@@ -158,9 +167,13 @@ class AccountingExpressionProcessor:
         else:
             self.currency = currency
         self.dp = self.currency.decimal_places
-        # before done_parsing: {(ml_domain, mode): set(acc_domain)}
-        # after done_parsing: {(ml_domain, mode): list(account_ids)}
+        # before done_parsing: {(ml_domain, mode, split_field): set(acc_domain)}
+        # after done_parsing: {(ml_domain, mode, split_field): list(account_ids)}
         self._map_account_ids = defaultdict(set)
+        # {(ml_domain, mode, split_field): {account_id: Accumulator}}, set by do_queries
+        self._data = None
+        # whether the parsed expressions select balances by their sign
+        self.uses_signed_balances = False
         # {account_domain: set(account_ids)}
         self._account_ids_by_acc_domain = defaultdict(set)
         # smart ending balance (returns AccountingNone if there
@@ -232,6 +245,12 @@ class AccountingExpressionProcessor:
             ml_domain = tuple()
         return field, mode, fld_name, acc_domain, ml_domain
 
+    @staticmethod
+    def _get_key(field, mode, fld_name, ml_domain):
+        """Get the key of the query for an accounting variable."""
+        split_field = fld_name if field in ("pbal", "nbal") else None
+        return ml_domain, mode, split_field
+
     def parse_expr(self, expr):
         """Parse an expression, extracting accounting variables.
 
@@ -242,12 +261,14 @@ class AccountingExpressionProcessor:
         """
         for mo in self._ACC_RE.finditer(expr):
             field, mode, fld_name, acc_domain, ml_domain = self._parse_match_object(mo)
+            if field in ("pbal", "nbal"):
+                self.uses_signed_balances = True
             if mode == self.MODE_END and self.smart_end:
                 modes = (self.MODE_INITIAL, self.MODE_VARIATION, self.MODE_END)
             else:
                 modes = (mode,)
             for mode in modes:
-                key = (ml_domain, mode)
+                key = self._get_key(field, mode, fld_name, ml_domain)
                 self._map_account_ids[key].add(acc_domain)
             if field == "fld":
                 if mode != self.MODE_VARIATION:
@@ -263,7 +284,7 @@ class AccountingExpressionProcessor:
                         self.env._("`fld` must have a field name in exression %s", expr)
                     )
                 self._custom_fields.add(fld_name)
-            else:
+            elif field not in ("pbal", "nbal"):
                 if fld_name:
                     raise UserError(
                         self.env._(
@@ -316,7 +337,9 @@ class AccountingExpressionProcessor:
     def get_aml_domain_for_expr(self, expr, date_from, date_to, account_id=None):
         """Get a domain on account.move.line for an expression.
 
-        Prerequisite: done_parsing() must have been invoked.
+        Prerequisite: done_parsing() must have been invoked. To select the
+        balances with the sign of pbal and nbal, do_queries() must have been
+        invoked with the same dates.
 
         Returns a domain that can be used to search on account.move.line.
         """
@@ -324,32 +347,77 @@ class AccountingExpressionProcessor:
         date_domain_by_mode = {}
         for mo in self._ACC_RE.finditer(expr):
             field, mode, fld_name, acc_domain, ml_domain = self._parse_match_object(mo)
+            account_ids = self._account_ids_by_acc_domain[acc_domain]
             aml_domain = list(ml_domain)
-            account_ids = set()
-            account_ids.update(self._account_ids_by_acc_domain[acc_domain])
             if not account_id:
                 aml_domain.append(("account_id", "in", tuple(account_ids)))
+            elif account_id in account_ids:
+                account_ids = {account_id}
+                aml_domain.append(("account_id", "=", account_id))
             else:
-                # filter on account_id
-                if account_id in account_ids:
-                    aml_domain.append(("account_id", "=", account_id))
-                else:
-                    continue
+                continue
             if field == "crd":
                 aml_domain.append(("credit", "<>", 0.0))
             elif field == "deb":
                 aml_domain.append(("debit", "<>", 0.0))
-            elif fld_name:
+            elif field == "fld":
                 aml_domain.append((fld_name, "!=", False))
-            aml_domains.append(expression.normalize_domain(aml_domain))
+            elif field in ("pbal", "nbal") and self._data is not None:
+                aml_domain = expression.AND(
+                    [
+                        aml_domain,
+                        self._get_sign_domain(
+                            field, mode, fld_name, account_ids, ml_domain
+                        ),
+                    ]
+                )
             if mode not in date_domain_by_mode:
                 date_domain_by_mode[mode] = self.get_aml_domain_for_dates(
                     date_from, date_to, mode
                 )
+            if self.uses_signed_balances:
+                # Keep the sign and account selection tied to its date range.
+                aml_domain = expression.AND([aml_domain, date_domain_by_mode[mode]])
+            aml_domains.append(expression.normalize_domain(aml_domain))
         assert aml_domains
+        if self.uses_signed_balances:
+            return expression.OR(aml_domains)
         # TODO we could do this for more precision:
         #      AND(OR(aml_domains[mode]), date_domain[mode]) for each mode
         return expression.OR(aml_domains) + expression.OR(date_domain_by_mode.values())
+
+    def _get_sign_domain(self, field, mode, fld_name, account_ids, ml_domain):
+        """Get a domain on the move lines of the balances selected by pbal or nbal."""
+        data = self._data[ml_domain, mode, fld_name]
+        if not fld_name:
+            signed_account_ids = [
+                account_id
+                for account_id in account_ids
+                if self._get_account_value(data[account_id], field, fld_name)
+                is not AccountingNone
+            ]
+            return [("account_id", "in", signed_account_ids)]
+        domains = []
+        for account_id in sorted(account_ids):
+            record_ids = defaultdict(set)
+            for root_company_id, group_id in self._get_split_balances(
+                data[account_id], field
+            ):
+                record_ids[root_company_id] |= self._split_record_ids[
+                    fld_name, group_id
+                ]
+            for company_id, ids in record_ids.items():
+                companies = self.companies.filtered(
+                    lambda c, root_id=company_id: c.root_id.id == root_id
+                )
+                domain = [
+                    ("account_id", "=", account_id),
+                    ("company_id", "in", companies.ids),
+                ]
+                if ids:
+                    domain.append((fld_name, "in", sorted(ids)))
+                domains.append(domain)
+        return expression.OR(domains)
 
     def get_aml_domain_for_dates(self, date_from, date_to, mode):
         if mode == self.MODE_VARIATION:
@@ -420,7 +488,12 @@ class AccountingExpressionProcessor:
             aml_model = self.env[aml_model]
         aml_model = aml_model.with_context(active_test=False)
         company_rates = self._get_company_rates(date_to)
-        # {(domain, mode): {account_id: Accumulator}}
+        # branches share the currency of their root company
+        self._root_company_rates = {
+            company.root_id.id: company_rates[company.id] for company in self.companies
+        }
+        # {(fld_name, group_id): set(record_ids)}
+        self._split_record_ids = defaultdict(set)
         self._data = defaultdict(
             lambda: defaultdict(
                 lambda: Accumulator(self._custom_fields),
@@ -429,10 +502,10 @@ class AccountingExpressionProcessor:
         domain_by_mode = {}
         ends = []
         for key in self._map_account_ids:
-            domain, mode = key
+            domain, mode, split_field = key
             if mode == self.MODE_END and self.smart_end:
                 # postpone computation of ending balance
-                ends.append((domain, mode))
+                ends.append(key)
                 continue
             if mode not in domain_by_mode:
                 domain_by_mode[mode] = self.get_aml_domain_for_dates(
@@ -442,6 +515,9 @@ class AccountingExpressionProcessor:
             domain.append(("account_id", "in", self._map_account_ids[key]))
             if additional_move_line_filter:
                 domain.extend(additional_move_line_filter)
+            groupby = ["account_id", "company_id"]
+            if split_field and self._has_split_field(aml_model, split_field):
+                groupby.append(split_field)
             # fetch sum of debit/credit, grouped by account_id
             _logger.debug("read_group domain: %s", domain)
             try:
@@ -449,7 +525,7 @@ class AccountingExpressionProcessor:
                     allowed_company_ids=self.companies.ids
                 )._read_group(
                     domain,
-                    groupby=("account_id", "company_id"),
+                    groupby=groupby,
                     aggregates=(
                         (
                             "debit:sum",
@@ -469,10 +545,21 @@ class AccountingExpressionProcessor:
                         exception=e,
                     )
                 ) from e
-            for account_id, company_id, debit, credit, *custom_fields_sums in accs:
+            for row in accs:
+                account_id, company_id, *records = row[: len(groupby)]
+                debit, credit, *custom_fields_sums = row[len(groupby) :]
                 rate, dp = company_rates[company_id.id]
                 debit = debit or 0.0
                 credit = credit or 0.0
+                if split_field:
+                    group_id = False
+                    for record in records:
+                        group_id = self._get_split_group(record).id
+                        self._split_record_ids[split_field, group_id].add(record.id)
+                    # only offset balances within a company and its branches
+                    self._data[key][account_id.id].split_balances[
+                        company_id.root_id.id, group_id
+                    ] += debit - credit
                 if mode in (self.MODE_INITIAL, self.MODE_UNALLOCATED) and float_is_zero(
                     debit - credit, precision_digits=self.dp
                 ):
@@ -491,13 +578,84 @@ class AccountingExpressionProcessor:
                     )
         # compute ending balances by summing initial and variation
         for key in ends:
-            domain, mode = key
-            initial_data = self._data[(domain, self.MODE_INITIAL)]
-            variation_data = self._data[(domain, self.MODE_VARIATION)]
+            domain, mode, split_field = key
+            initial_data = self._data[domain, self.MODE_INITIAL, split_field]
+            variation_data = self._data[domain, self.MODE_VARIATION, split_field]
             account_ids = set(initial_data.keys()) | set(variation_data.keys())
             for account_id in account_ids:
                 self._data[key][account_id] += initial_data[account_id]
                 self._data[key][account_id] += variation_data[account_id]
+
+    def _has_split_field(self, aml_model, fld_name):
+        """Check a field used to split balances.
+
+        Returns False if only the actual move lines have this field. Sources
+        without it, such as budgets by account, have one balance per account.
+        """
+        field = aml_model._fields.get(fld_name) or self.env[
+            "account.move.line"
+        ]._fields.get(fld_name)
+        if not field or field.type != "many2one":
+            raise UserError(
+                self.env._(
+                    "`pbal` and `nbal` can only be split by a many2one field "
+                    "of the move lines, not by `%s`.",
+                    fld_name,
+                )
+            )
+        return fld_name in aml_model._fields
+
+    def _get_split_group(self, record):
+        """Get the record which shares its balance with the given one."""
+        if record._name == "res.partner":
+            # Invoices are booked on a company, but payments often on its contact.
+            return record.sudo().commercial_partner_id
+        return record
+
+    def _get_split_balances(self, entry, field):
+        """Get the balances with the sign of pbal or nbal, by group."""
+        balances = {}
+        for group, balance in entry.split_balances.items():
+            rate, dp = self._root_company_rates[group[0]]
+            # adding up several records leaves float noise on settled groups
+            if not float_is_zero(balance, precision_digits=dp) and (
+                balance > 0 if field == "pbal" else balance < 0
+            ):
+                balances[group] = balance * rate
+        return balances
+
+    def _get_value(self, field, mode, fld_name, account_ids, ml_domain):
+        """Get the amount of an accounting variable for the given accounts."""
+        v = AccountingNone
+        account_ids_data = self._data[self._get_key(field, mode, fld_name, ml_domain)]
+        for account_id in account_ids:
+            v += self._get_account_value(account_ids_data[account_id], field, fld_name)
+        # in initial balance mode, assume 0 is None
+        # as it does not make sense to distinguish 0 from "no data"
+        if (
+            v is not AccountingNone
+            and mode in (self.MODE_INITIAL, self.MODE_UNALLOCATED)
+            and float_is_zero(v, precision_digits=self.dp)
+        ):
+            v = AccountingNone
+        return v
+
+    def _get_account_value(self, entry, field, fld_name):
+        if field in ("pbal", "nbal") and fld_name:
+            return sum(self._get_split_balances(entry, field).values(), AccountingNone)
+        debit, credit = entry.debit, entry.credit
+        if field == "bal":
+            return debit - credit
+        if field == "pbal":
+            return debit - credit if debit >= credit else AccountingNone
+        if field == "nbal":
+            return debit - credit if debit < credit else AccountingNone
+        if field == "deb":
+            return debit
+        if field == "crd":
+            return credit
+        assert field == "fld"
+        return entry.custom_fields[fld_name]
 
     def replace_expr(self, expr):
         """Replace accounting variables in an expression by their amount.
@@ -509,37 +667,8 @@ class AccountingExpressionProcessor:
 
         def f(mo):
             field, mode, fld_name, acc_domain, ml_domain = self._parse_match_object(mo)
-            key = (ml_domain, mode)
-            account_ids_data = self._data[key]
-            v = AccountingNone
             account_ids = self._account_ids_by_acc_domain[acc_domain]
-            for account_id in account_ids:
-                entry = account_ids_data[account_id]
-                debit = entry.debit
-                credit = entry.credit
-                if field == "bal":
-                    v += debit - credit
-                elif field == "pbal":
-                    if debit >= credit:
-                        v += debit - credit
-                elif field == "nbal":
-                    if debit < credit:
-                        v += debit - credit
-                elif field == "deb":
-                    v += debit
-                elif field == "crd":
-                    v += credit
-                else:
-                    assert field == "fld"
-                    v += entry.custom_fields[fld_name]
-            # in initial balance mode, assume 0 is None
-            # as it does not make sense to distinguish 0 from "no data"
-            if (
-                v is not AccountingNone
-                and mode in (self.MODE_INITIAL, self.MODE_UNALLOCATED)
-                and float_is_zero(v, precision_digits=self.dp)
-            ):
-                v = AccountingNone
+            v = self._get_value(field, mode, fld_name, account_ids, ml_domain)
             return "(" + repr(v) + ")"
 
         return self._ACC_RE.sub(f, expr)
@@ -555,50 +684,21 @@ class AccountingExpressionProcessor:
 
         def f(mo):
             field, mode, fld_name, acc_domain, ml_domain = self._parse_match_object(mo)
-            key = (ml_domain, mode)
             # first check if account_id is involved in
             # the current expression part
             if account_id not in self._account_ids_by_acc_domain[acc_domain]:
                 return "(AccountingNone)"
             # here we know account_id is involved in acc_domain
-            account_ids_data = self._data[key]
-            entry = account_ids_data[account_id]
-            debit = entry.debit
-            credit = entry.credit
-            if field == "bal":
-                v = debit - credit
-            elif field == "pbal":
-                if debit >= credit:
-                    v = debit - credit
-                else:
-                    v = AccountingNone
-            elif field == "nbal":
-                if debit < credit:
-                    v = debit - credit
-                else:
-                    v = AccountingNone
-            elif field == "deb":
-                v = debit
-            elif field == "crd":
-                v = credit
-            else:
-                assert field == "fld"
-                v = entry.custom_fields[fld_name]
-            # in initial balance mode, assume 0 is None
-            # as it does not make sense to distinguish 0 from "no data"
-            if (
-                v is not AccountingNone
-                and mode in (self.MODE_INITIAL, self.MODE_UNALLOCATED)
-                and float_is_zero(v, precision_digits=self.dp)
-            ):
-                v = AccountingNone
+            v = self._get_value(field, mode, fld_name, {account_id}, ml_domain)
             return "(" + repr(v) + ")"
 
         account_ids = set()
         for expr in exprs:
             for mo in self._ACC_RE.finditer(expr):
-                _, mode, _, acc_domain, ml_domain = self._parse_match_object(mo)
-                key = (ml_domain, mode)
+                field, mode, fld_name, acc_domain, ml_domain = self._parse_match_object(
+                    mo
+                )
+                key = self._get_key(field, mode, fld_name, ml_domain)
                 account_ids_data = self._data[key]
                 for account_id in self._account_ids_by_acc_domain[acc_domain]:
                     if account_ids_data[account_id].has_data():
@@ -617,7 +717,7 @@ class AccountingExpressionProcessor:
         aep.parse_expr(expr)
         aep.done_parsing()
         aep.do_queries(date_from, date_to)
-        return {k: (v.debit, v.credit) for k, v in aep._data[((), mode)].items()}
+        return {k: (v.debit, v.credit) for k, v in aep._data[(), mode, None].items()}
 
     @classmethod
     def get_balances_initial(cls, companies, date):

@@ -114,6 +114,47 @@ class TestMisBudgetByAccount(TransactionCase):
         matrix = instance._compute_matrix()
         assert_matrix(matrix, [[24]])
 
+    def test_balance_split_by_partner(self):
+        """Budget items have no partner: the sign is tested on the account"""
+        account = self.env["account.account"].create(
+            dict(name="receivable", code="1R", account_type="asset_current")
+        )
+        self.kpi1.expression = f"pbale.partner_id[('id', '=', {account.id})]"
+        self.budget.date_from = "2016-01-01"
+        self.budget.item_ids = [
+            (0, 0, dict(vals, account_id=account.id))
+            for vals in (
+                dict(date_from="2016-12-01", date_to="2016-12-31", debit=100),
+                dict(date_from="2017-01-01", date_to="2017-01-31", credit=20),
+            )
+        ]
+        instance = self.env["mis.report.instance"].create(
+            dict(name="test instance", report_id=self.report.id, comparison_mode=True)
+        )
+        dates = dict(manual_date_from="2017-01-01", manual_date_to="2017-01-31")
+        _actuals, budget = self.env["mis.report.instance.period"].create(
+            [
+                dict(dates, name="actuals", report_instance_id=instance.id),
+                dict(
+                    dates,
+                    name="budget",
+                    report_instance_id=instance.id,
+                    source=SRC_MIS_BUDGET_BY_ACCOUNT,
+                    source_mis_budget_by_account_id=self.budget.id,
+                ),
+            ]
+        )
+        assert_matrix(instance._compute_matrix(), [[None, 80]])
+        action = instance.drilldown(
+            dict(
+                period_id=budget.id,
+                kpi_id=self.kpi1.id,
+                expr=self.kpi1.expression,
+            )
+        )
+        items = self.env[action["res_model"]].search(action["domain"])
+        self.assertEqual(sum(items.mapped("balance")), 80)
+
     def test_copy(self):
         budget2 = self.budget.copy()
         self.assertEqual(len(budget2.item_ids), len(self.budget.item_ids))

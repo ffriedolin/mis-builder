@@ -176,6 +176,16 @@ data: ``{bal|crd|deb|pbal|nbal|fld}{pieu}(.fieldname)?[account selector][journal
 * ``fld``: custom numerical field
 * ``p``, ``i``, ``e``: respectively variation over the period, initial balance, ending balance
 * .fieldname: when ``fld`` is used, the field name to use (eg ``fldp.quantity``).
+  With ``pbal`` and ``nbal``, it can be a many2one field of the move lines. The sign
+  is then tested for each value of that field on each account, instead of the balance
+  of the whole account (eg ``pbale.partner_id``):
+
+  * With ``partner_id``, a company and its contacts count as one partner.
+  * Move lines without a value count together.
+  * If several companies use an account, their balances are not offset against each
+    other, except between a company and its branches.
+  * Sources without the field, such as budgets by account, keep one balance per account.
+
 * The account selector is a like expression on the account code (eg ``[70%]``, etc),
   or a domain over accounts (eg ``[("tag_ids.name", "=", "mytag")]``).
 * The journal items domain is an Odoo domain filter on journal items.
@@ -195,6 +205,10 @@ Examples
 * ``bal[70]``: variation of the balance of account 70 over the period (it is the same as balp[70].
 * ``bali[70,60]``: initial balance of accounts 70 and 60.
 * ``bale[1%]``: balance of accounts starting with 1 at end of period.
+* ``pbale.partner_id[40%]`` and ``-nbale.partner_id[40%]``: what partners owe and what
+  is owed to partners on accounts starting with 40. If one partner owes 100 and
+  another has a credit of 40 on the same account, the result is 100 and 40, while
+  ``pbale[40%]`` returns 60.
 * ``crdp[40%]``: sum of all credits on accounts starting with 40 during the period.
 * ``debp[55%][('journal_id.code', '=', 'BNK1')]``: sum of all debits on accounts 55 and
   journal BNK1 during the period.
